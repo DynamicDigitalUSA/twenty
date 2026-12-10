@@ -1,0 +1,182 @@
+name: DDA build image
+
+# Builds the fork with upstream's Dockerfile and pushes to GHCR.
+# Tags are the commit SHA and a version tag. This workflow never pushes "latest".
+# GitHub schedules and workflow_dispatch run from the default branch; push builds
+# run from the commit on dda. Set the default branch to dda so a manual run from
+# the Actions tab lists this file without hunting for the branch.
+
+on:
+  push:
+    branches: [dda]
+    tags: ['v*', 'dda-v*', 'twenty/v*']
+    paths-ignore:
+      # Bookkeeping commit from the upstream sync. It does not change the image.
+      - 'deploy/dda/UPSTREAM_TAG'
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Optional version tag override (letters, numbers, dot, underscore, hyphen). Empty uses <version>-dda.<sha>.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: dda-build-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/dynamicdigitalusa/twenty
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  build:
+    timeout-minutes: 180
+    # Optional repository variable, for example ubuntu-latest-8-cores (32 GB) if a
+    # standard runner runs out of memory. Public ubuntu-latest is 4 vCPU / 16 GB;
+    # private ubuntu-latest is 2 vCPU / 8 GB. Both have a small root disk.
+    runs-on: ${{ vars.DDA_RUNNER != '' && vars.DDA_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+
+      - name: Free disk and cover the frontend heap
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/lib/node_modules \
+            /usr/local/share/powershell \
+            /usr/share/miniconda \
+            /opt/microsoft || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h
+
+          # The Dockerfile's frontend stage sets NODE_OPTIONS=--max-old-space-size=8192.
+          # Private standard runners have 8 GB RAM, so give that case swap. Public
+          # runners have 16 GB and do not need it. Leave at least 12 GiB for BuildKit.
+          MEM_KB=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+          AVAIL_KB=$(df -Pk / | awk 'NR==2 {print $4}')
+          echo "RAM ${MEM_KB} KiB, free disk ${AVAIL_KB} KiB"
+          if [ "$MEM_KB" -lt 14000000 ]; then
+            SWAP_KB=8388608
+            if [ "$AVAIL_KB" -lt $((SWAP_KB + 12582912)) ]; then
+              echo "::error::Need 8 GiB of swap plus 12 GiB free for the image build (have ${AVAIL_KB} KiB free)."
+              exit 1
+            fi
+            sudo fallocate -l 8G /mnt/dda-swapfile
+            sudo chmod 600 /mnt/dda-swapfile
+            sudo mkswap /mnt/dda-swapfile
+            sudo swapon /mnt/dda-swapfile
+          fi
+          AVAIL_KB=$(df -Pk / | awk 'NR==2 {print $4}')
+          if [ "$AVAIL_KB" -lt 12582912 ]; then
+            echo "::error::Less than 12 GiB free after preparation (${AVAIL_KB} KiB)."
+            exit 1
+          fi
+          free -h
+          df -h
+
+      - name: Image tags
+        id: tags
+        env:
+          VERSION_TAG_OVERRIDE: ${{ inputs.version_tag }}
+        run: |
+          VERSION=$(sed -n "s/.*TWENTY_CURRENT_VERSION = '\([0-9.]*\)'.*/\1/p" \
+            packages/twenty-server/src/engine/core-modules/upgrade/constants/twenty-current-version.constant.ts)
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read TWENTY_CURRENT_VERSION"
+            exit 1
+          fi
+          FULL=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short=12 HEAD)
+          SHA_TAG="sha-${FULL}"
+          if [ -n "$VERSION_TAG_OVERRIDE" ]; then
+            VERSION_TAG="$VERSION_TAG_OVERRIDE"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION_TAG=$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')
+          else
+            VERSION_TAG="${VERSION}-dda.${SHORT}"
+          fi
+          if [ "$VERSION_TAG" = "latest" ]; then
+            echo "::error::Refusing to publish the latest tag."
+            exit 1
+          fi
+          if ! printf '%s' "$VERSION_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+            echo "::error::Version tag ${VERSION_TAG} is not a valid Docker tag."
+            exit 1
+          fi
+          {
+            echo "sha_tag=${SHA_TAG}"
+            echo "version_tag=${VERSION_TAG}"
+            echo "app_version=${VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "SHA tag ${SHA_TAG}"
+          echo "Version tag ${VERSION_TAG}"
+          echo "APP_VERSION ${VERSION}"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          driver: docker-container
+
+      - name: Login to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: packages/twenty-docker/twenty/Dockerfile
+          target: twenty
+          push: true
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          build-args: |
+            APP_VERSION=${{ steps.tags.outputs.app_version }}
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tags.outputs.sha_tag }}
+            ${{ env.IMAGE }}:${{ steps.tags.outputs.version_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=twenty
+            org.opencontainers.image.description=Dynamic Digital Twenty image
+          cache-from: type=gha,scope=dda-twenty
+          cache-to: type=gha,mode=max,scope=dda-twenty,ignore-error=true
+
+      - name: Publish tags
+        run: |
+          {
+            echo "### Image"
+            echo ""
+            echo '```'
+            echo "${IMAGE}:${SHA_TAG}"
+            echo "${IMAGE}:${VERSION_TAG}"
+            echo '```'
+            echo ""
+            echo "Set Dokploy \`IMAGE_TAG\` to \`${VERSION_TAG}\` or \`${SHA_TAG}\`. Do not use \`latest\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SHA_TAG: ${{ steps.tags.outputs.sha_tag }}
+          VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
