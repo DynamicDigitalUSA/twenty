@@ -1,0 +1,42 @@
+name: DDA sync upstream
+
+# Fast-forwards fork main to twentyhq/twenty main, and opens a PR into dda when
+# a new twenty/v* release tag is not already contained in dda.
+# schedule runs only after this file is on the repository default branch.
+# Set the default branch to dda. Until then, run this workflow by hand.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to consider (default is the newest twenty/v*). Example twenty/v2.72.0
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  sync:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dda
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: dda
+          fetch-depth: 0
+
+      - name: Sync upstream
+        env:
+          PUSH: '1'
+          REQUESTED_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/dda/sync-upstream.sh

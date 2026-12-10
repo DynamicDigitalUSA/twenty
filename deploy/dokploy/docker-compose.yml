@@ -1,0 +1,139 @@
+# Isolated Twenty stack for Dokploy. Service DNS names are dda-twenty-* because
+# production already publishes twenty-db, twenty-redis, twenty-server, and
+# twenty-worker on the shared dokploy-network.
+# Volume paths are relative to this file: code/deploy/dokploy/ -> ../../../files
+# is the Dokploy per-app files directory. Raw compose (file in code/) must set
+# DDA_FILES_DIR=../files.
+
+name: dda-twenty
+
+services:
+  dda-twenty-change-vol-ownership:
+    image: ubuntu:24.04
+    user: root
+    restart: "no"
+    volumes:
+      - ${DDA_FILES_DIR:-../../../files}/server-local-data:/mnt/server-local-data
+      - ${DDA_FILES_DIR:-../../../files}/docker-data:/mnt/docker-data
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /mnt/server-local-data /mnt/docker-data
+        chown -R 1000:1000 /mnt/server-local-data /mnt/docker-data
+    networks:
+      - dokploy-network
+
+  dda-twenty-db:
+    image: postgres:16-alpine
+    restart: always
+    volumes:
+      - ${DDA_FILES_DIR:-../../../files}/db-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${PG_DATABASE_NAME:-default}
+      POSTGRES_USER: ${PG_DATABASE_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_DATABASE_PASSWORD:?Set PG_DATABASE_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - dokploy-network
+
+  dda-twenty-redis:
+    image: redis:7-alpine
+    restart: always
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - ${DDA_FILES_DIR:-../../../files}/redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - dokploy-network
+
+  dda-twenty-server:
+    image: ghcr.io/dynamicdigitalusa/twenty:${IMAGE_TAG:?Set IMAGE_TAG to a published tag, not latest}
+    restart: always
+    stop_grace_period: 120s
+    expose:
+      - "3000"
+    volumes:
+      - ${DDA_FILES_DIR:-../../../files}/server-local-data:/app/packages/twenty-server/.local-storage
+      - ${DDA_FILES_DIR:-../../../files}/docker-data:/app/docker-data
+    environment:
+      NODE_PORT: 3000
+      PG_DATABASE_URL: postgres://${PG_DATABASE_USER:-postgres}:${PG_DATABASE_PASSWORD:?Set PG_DATABASE_PASSWORD}@dda-twenty-db:5432/${PG_DATABASE_NAME:-default}
+      REDIS_URL: redis://dda-twenty-redis:6379
+      SERVER_URL: ${SERVER_URL:?Set SERVER_URL}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY}
+      APP_SECRET: ${APP_SECRET:-}
+      STORAGE_TYPE: ${STORAGE_TYPE:-local}
+      DISABLE_DB_MIGRATIONS: "false"
+      DISABLE_CRON_JOBS_REGISTRATION: "false"
+      EMAIL_DRIVER: ${EMAIL_DRIVER:-LOGGER}
+      MESSAGING_PROVIDER_GMAIL_ENABLED: ${MESSAGING_PROVIDER_GMAIL_ENABLED:-false}
+      CALENDAR_PROVIDER_GOOGLE_ENABLED: ${CALENDAR_PROVIDER_GOOGLE_ENABLED:-false}
+      MESSAGING_PROVIDER_MICROSOFT_ENABLED: ${MESSAGING_PROVIDER_MICROSOFT_ENABLED:-false}
+      CALENDAR_PROVIDER_MICROSOFT_ENABLED: ${CALENDAR_PROVIDER_MICROSOFT_ENABLED:-false}
+      AUTH_GOOGLE_ENABLED: ${AUTH_GOOGLE_ENABLED:-false}
+      AUTH_MICROSOFT_ENABLED: ${AUTH_MICROSOFT_ENABLED:-false}
+    extra_hosts:
+      - "${SERVER_DOMAIN:?Set SERVER_DOMAIN}:host-gateway"
+    depends_on:
+      dda-twenty-change-vol-ownership:
+        condition: service_completed_successfully
+      dda-twenty-db:
+        condition: service_healthy
+      dda-twenty-redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:3000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 180s
+    networks:
+      - dokploy-network
+
+  dda-twenty-worker:
+    image: ghcr.io/dynamicdigitalusa/twenty:${IMAGE_TAG:?Set IMAGE_TAG to a published tag, not latest}
+    restart: always
+    command: ["yarn", "worker:prod"]
+    volumes:
+      - ${DDA_FILES_DIR:-../../../files}/server-local-data:/app/packages/twenty-server/.local-storage
+      - ${DDA_FILES_DIR:-../../../files}/docker-data:/app/docker-data
+    environment:
+      PG_DATABASE_URL: postgres://${PG_DATABASE_USER:-postgres}:${PG_DATABASE_PASSWORD:?Set PG_DATABASE_PASSWORD}@dda-twenty-db:5432/${PG_DATABASE_NAME:-default}
+      REDIS_URL: redis://dda-twenty-redis:6379
+      SERVER_URL: ${SERVER_URL:?Set SERVER_URL}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY}
+      APP_SECRET: ${APP_SECRET:-}
+      STORAGE_TYPE: ${STORAGE_TYPE:-local}
+      DISABLE_DB_MIGRATIONS: "true"
+      DISABLE_CRON_JOBS_REGISTRATION: "true"
+      EMAIL_DRIVER: ${EMAIL_DRIVER:-LOGGER}
+      MESSAGING_PROVIDER_GMAIL_ENABLED: ${MESSAGING_PROVIDER_GMAIL_ENABLED:-false}
+      CALENDAR_PROVIDER_GOOGLE_ENABLED: ${CALENDAR_PROVIDER_GOOGLE_ENABLED:-false}
+      MESSAGING_PROVIDER_MICROSOFT_ENABLED: ${MESSAGING_PROVIDER_MICROSOFT_ENABLED:-false}
+      CALENDAR_PROVIDER_MICROSOFT_ENABLED: ${CALENDAR_PROVIDER_MICROSOFT_ENABLED:-false}
+      AUTH_GOOGLE_ENABLED: ${AUTH_GOOGLE_ENABLED:-false}
+      AUTH_MICROSOFT_ENABLED: ${AUTH_MICROSOFT_ENABLED:-false}
+    extra_hosts:
+      - "${SERVER_DOMAIN:?Set SERVER_DOMAIN}:host-gateway"
+    depends_on:
+      dda-twenty-db:
+        condition: service_healthy
+      dda-twenty-redis:
+        condition: service_healthy
+      dda-twenty-server:
+        condition: service_healthy
+    networks:
+      - dokploy-network
+
+networks:
+  dokploy-network:
+    external: true
